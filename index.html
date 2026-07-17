@@ -277,6 +277,7 @@ const state = {
   player: null, // { name, school, grade }
   solo: null,
   mp: null,
+  mpJoinError: "",
 };
 
 /* =========================================================
@@ -435,6 +436,9 @@ function render(){
   if(state.screen === "soloGame") return renderSoloGame(root);
   if(state.screen === "soloResult") return renderSoloResult(root);
   if(state.screen === "mpSetup") return renderMpSetup(root);
+  if(state.screen === "mpHostForm") return renderMpHostForm(root);
+  if(state.screen === "mpHostWaiting") return renderMpHostWaiting(root);
+  if(state.screen === "mpJoinForm") return renderMpJoinForm(root);
   if(state.screen === "mpGame") return renderMpGame(root);
   if(state.screen === "mpResult") return renderMpResult(root);
   if(state.screen === "leaderboard") return renderLeaderboard(root);
@@ -480,7 +484,7 @@ function renderLogin(root){
         <h1 class="marquee-title">Mastering Basic <span class="accent">Math</span> Operations</h1>
         <p class="login-sub">Blast off into a galaxy of addition, subtraction, multiplication &amp; division.</p>
         <div class="rocket-divider"><span class="dash"></span><span class="rk">🛰️</span><span class="dash"></span></div>
-        <form onsubmit="return doLogin(event)" style="text-align:left;">
+        <form onsubmit="return doLogin(event)" novalidate style="text-align:left;">
           <label class="field">Callsign (your name)</label>
           <input type="text" id="f_name" placeholder="e.g. Alex Santos" required>
           <label class="field">School</label>
@@ -515,6 +519,7 @@ function doLogin(ev){
   return false;
 }
 function logout(){
+  stopMpPolling();
   state.player = null;
   state.solo = null;
   state.mp = null;
@@ -541,7 +546,7 @@ function renderMenu(root){
         <button class="tile" onclick="goMpSetup()">
           <span class="ticon">🤝</span>
           <h3>Multiplayer Duel</h3>
-          <p>Face a rival on the same device. Same question, 3 options — first correct tap scores!</p>
+          <p>Face a rival on a different device. Share a mission code, buzz in first, and duel live.</p>
         </button>
         <button class="tile" onclick="goLeaderboard()">
           <span class="ticon">🏆</span>
@@ -611,7 +616,7 @@ function renderSoloGame(root){
         <div class="qlabel">Solve:</div>
         <div class="question-text">${q.text} = ?</div>
         ${!s.answered ? `
-          <form onsubmit="return submitSoloAnswer(event)">
+          <form onsubmit="return submitSoloAnswer(event)" novalidate>
             <input type="number" step="any" inputmode="numeric" class="answer-input" id="soloAnswerInput" placeholder="?" autofocus required>
             <div style="margin-top:18px;">
               <button type="submit" class="btn">Check Answer</button>
@@ -701,176 +706,379 @@ function renderSoloResult(root){
 }
 
 /* =========================================================
-   MULTIPLAYER MODE
+   MULTIPLAYER MODE — cross-device duel via shared game rooms
 ========================================================= */
+function genRoomCode(){
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I to avoid confusion
+  let code = "";
+  for(let i=0;i<5;i++) code += chars.charAt(rand(0, chars.length-1));
+  return code;
+}
+function roomKey(code){ return `duel:${code}`; }
+async function loadRoom(code){
+  try{
+    const r = await window.storage.get(roomKey(code), true);
+    return r && r.value ? JSON.parse(r.value) : null;
+  }catch(e){ return null; }
+}
+async function saveRoom(code, data){
+  try{ await window.storage.set(roomKey(code), JSON.stringify(data), true); }catch(e){}
+}
+async function deleteRoom(code){
+  try{ await window.storage.delete(roomKey(code), true); }catch(e){}
+}
+
+function stopMpPolling(){
+  if(state.mp && state.mp.pollId){ clearInterval(state.mp.pollId); state.mp.pollId = null; }
+}
+function startMpPolling(){
+  stopMpPolling();
+  state.mp.pollId = setInterval(pollMpRoom, 1500);
+}
+async function pollMpRoom(){
+  if(!state.mp || !state.mp.code) return;
+  const room = await loadRoom(state.mp.code);
+  if(!room) return;
+  state.mp.room = room;
+  if(state.screen === "mpHostWaiting" && room.guestName){
+    state.screen = "mpGame";
+  }
+  if(state.screen === "mpGame" && room.phase === "finished"){
+    await handleMpFinish();
+    state.screen = "mpResult";
+    stopMpPolling();
+  }
+  if(["mpGame","mpHostWaiting","mpResult"].includes(state.screen)) render();
+}
+
 function renderMpSetup(root){
   root.innerHTML = `
     ${topbar()}
-    <div class="wrap" style="max-width:560px;">
+    <div class="wrap" style="max-width:640px;">
       <span class="eyebrow">Multiplayer Duel</span>
-      <h2 class="page-title">Set up the duel</h2>
-      <p class="page-sub">Pass the device between two players. Same question, 3 options each round — first correct tap scores the point.</p>
+      <h2 class="page-title">Duel across devices</h2>
+      <p class="page-sub">One pilot hosts and shares a mission code — the other joins on their own device. Same questions, live scores, first to buzz answers.</p>
+      <div class="menu-grid">
+        <button class="tile" onclick="goMpHostForm()">
+          <span class="ticon">🛠️</span>
+          <h3>Host a Duel</h3>
+          <p>Set the grade and operation, get a mission code, and wait for your rival to join.</p>
+        </button>
+        <button class="tile" onclick="goMpJoinForm()">
+          <span class="ticon">📡</span>
+          <h3>Join a Duel</h3>
+          <p>Enter the mission code your rival shared with you to jump into their duel.</p>
+        </button>
+      </div>
+      <div class="btn-row"><button class="btn secondary" onclick="goMenu()">Main Menu</button></div>
+    </div>
+  `;
+}
+
+function renderMpHostForm(root){
+  root.innerHTML = `
+    ${topbar()}
+    <div class="wrap" style="max-width:560px;">
+      <span class="eyebrow">Host a Duel</span>
+      <h2 class="page-title">Set the flight plan</h2>
+      <p class="page-sub">Choose grade and operation. Your rival will join with these same settings.</p>
       <div class="card">
-        <label class="field">Player 1</label>
-        <input type="text" value="${escapeHtml(state.player.name)}" disabled>
-        <label class="field">Player 2 name</label>
-        <input type="text" id="mp_p2name" placeholder="e.g. Jamie" required>
-        <div class="form-row-2">
-          <div>
-            <label class="field">Grade level</label>
-            <select id="mp_grade">
-              ${[1,2,3,4,5,6].map(g=>`<option value="${g}" ${g===state.player.grade?"selected":""}>${GRADE_CONFIG[g].label}</option>`).join("")}
-            </select>
-          </div>
-          <div>
-            <label class="field">Operation</label>
-            <select id="mp_op">
-              ${OPERATIONS.map(o=>`<option value="${o.key}">${o.label}</option>`).join("")}
-            </select>
-          </div>
-        </div>
-        <button class="btn block" style="margin-top:22px;" onclick="startMp()">Start Duel 🤝</button>
-        <button class="btn secondary block" style="margin-top:10px;" onclick="goMenu()">Back to menu</button>
+        <label class="field">Grade level</label>
+        <select id="mph_grade">
+          ${[1,2,3,4,5,6].map(g=>`<option value="${g}" ${g===state.player.grade?"selected":""}>${GRADE_CONFIG[g].label}</option>`).join("")}
+        </select>
+        <label class="field">Operation</label>
+        <select id="mph_op">
+          ${OPERATIONS.map(o=>`<option value="${o.key}">${o.label}</option>`).join("")}
+        </select>
+        <button class="btn block" style="margin-top:22px;" onclick="mpHostCreate()">Create Mission Code 🚀</button>
+        <button class="btn secondary block" style="margin-top:10px;" onclick="goMpSetup()">Back</button>
       </div>
     </div>
   `;
 }
-function startMp(){
-  const p2name = document.getElementById("mp_p2name").value.trim();
-  if(!p2name){ alert("Enter Player 2's name to start the duel."); return; }
-  const grade = Number(document.getElementById("mp_grade").value);
-  const operation = document.getElementById("mp_op").value;
-  state.mp = {
-    p2name, grade, operation,
-    questions: genQuestionSet(grade, operation, MP_ROUNDS),
-    round: 0,
-    scores: { p1: 0, p2: 0 },
-    phase: "ready", // ready -> answering -> revealed
-    buzzedBy: null,
-    options: [],
+async function mpHostCreate(){
+  const grade = Number(document.getElementById("mph_grade").value);
+  const operation = document.getElementById("mph_op").value;
+  let code, existing, tries = 0;
+  do{
+    code = genRoomCode();
+    existing = await loadRoom(code);
+    tries++;
+  } while(existing && tries < 8);
+  const questions = genQuestionSet(grade, operation, MP_ROUNDS);
+  const room = {
+    code, grade, operation,
+    hostName: state.player.name, hostSchool: state.player.school, hostGrade: state.player.grade,
+    guestName: null, guestSchool: null, guestGrade: null,
+    questions, round: 0, scores: { host: 0, guest: 0 },
+    phase: "waiting", buzzedBy: null,
+    options: genOptions(questions[0].answer),
     lastResult: null,
+    createdAt: Date.now(), updatedAt: Date.now(),
   };
-  state.mp.options = genOptions(state.mp.questions[0].answer);
-  state.screen = "mpGame";
+  await saveRoom(code, room);
+  state.mp = { role: "host", code, room, recorded: false, buzzMsg: "" };
+  state.screen = "mpHostWaiting";
+  render();
+  startMpPolling();
+}
+function renderMpHostWaiting(root){
+  const room = state.mp.room;
+  root.innerHTML = `
+    ${topbar()}
+    <div class="wrap" style="max-width:480px;">
+      <div class="card" style="text-align:center;">
+        <span class="eyebrow">Awaiting Rival</span>
+        <h2 class="page-title">Share this mission code</h2>
+        <div class="mono" style="font-size:44px; font-weight:700; letter-spacing:.12em; color:var(--gold); margin:14px 0;">${escapeHtml(room.code)}</div>
+        <p class="result-comment">Have your rival open Math Mission on their own device, choose <b>Join a Duel</b>, and enter this code.</p>
+        <div class="rocket-divider"><span class="dash"></span><span class="rk">🛰️</span><span class="dash"></span></div>
+        <p style="color:var(--dim); font-size:13px;">Waiting for a pilot to connect…</p>
+        <div class="btn-row"><button class="btn secondary" onclick="mpHostCancel()">Cancel Duel</button></div>
+      </div>
+    </div>
+  `;
+}
+async function mpHostCancel(){
+  const code = state.mp ? state.mp.code : null;
+  stopMpPolling();
+  if(code) await deleteRoom(code);
+  state.mp = null;
+  state.screen = "mpSetup";
   render();
 }
+
+function renderMpJoinForm(root){
+  root.innerHTML = `
+    ${topbar()}
+    <div class="wrap" style="max-width:480px;">
+      <span class="eyebrow">Join a Duel</span>
+      <h2 class="page-title">Enter the mission code</h2>
+      <p class="page-sub">Ask your rival for their code, then type it below.</p>
+      <div class="card">
+        <form onsubmit="return mpJoinSubmit(event)" novalidate>
+          <label class="field">Mission code</label>
+          <input type="text" id="mpj_code" class="answer-input mono" style="max-width:none; font-size:26px; letter-spacing:.15em; text-transform:uppercase;" maxlength="6" placeholder="XXXXX" oninput="this.value=this.value.toUpperCase()" required autofocus>
+          ${state.mpJoinError ? `<div class="error-msg">${escapeHtml(state.mpJoinError)}</div>` : ""}
+          <button type="submit" class="btn block" style="margin-top:20px;">Join Duel 🤝</button>
+          <button type="button" class="btn secondary block" style="margin-top:10px;" onclick="goMpSetup()">Back</button>
+        </form>
+      </div>
+    </div>
+  `;
+}
+async function mpJoinSubmit(ev){
+  ev.preventDefault();
+  const code = document.getElementById("mpj_code").value.trim().toUpperCase();
+  if(!code) return false;
+  const room = await loadRoom(code);
+  if(!room){
+    state.mpJoinError = "No mission found with that code. Double-check it and try again.";
+    render();
+    return false;
+  }
+  if(room.phase === "finished"){
+    state.mpJoinError = "This duel has already finished.";
+    render();
+    return false;
+  }
+  if(room.guestName && room.guestName.trim().toLowerCase() !== state.player.name.trim().toLowerCase()){
+    state.mpJoinError = "This duel already has two pilots aboard.";
+    render();
+    return false;
+  }
+  room.guestName = state.player.name;
+  room.guestSchool = state.player.school;
+  room.guestGrade = state.player.grade;
+  if(room.phase === "waiting") room.phase = "ready";
+  room.updatedAt = Date.now();
+  await saveRoom(code, room);
+  state.mp = { role: "guest", code, room, recorded: false, buzzMsg: "" };
+  state.mpJoinError = "";
+  state.screen = "mpGame";
+  render();
+  startMpPolling();
+  return false;
+}
+
 function renderMpGame(root){
-  const m = state.mp;
-  const q = m.questions[m.round];
-  const pct = Math.round((m.round / m.questions.length) * 100);
+  const local = state.mp;
+  const room = local ? local.room : null;
+  if(!room){
+    root.innerHTML = `${topbar()}<div class="wrap"><div class="empty">Connecting to duel room…</div></div>`;
+    return;
+  }
+  const myRole = local.role;
+  const oppRole = myRole === "host" ? "guest" : "host";
+  const myName = myRole === "host" ? room.hostName : room.guestName;
+  const oppName = oppRole === "host" ? room.hostName : room.guestName;
+  const q = room.questions[room.round];
+  const pct = Math.round((room.round / room.questions.length) * 100);
+  const iBuzzedFirst = room.buzzedBy === myRole;
   root.innerHTML = `
     ${topbar()}
     <div class="wrap" style="max-width:600px;">
       <div class="progress-row">
-        <span>Round ${m.round+1} of ${m.questions.length}</span>
+        <span>Round ${room.round+1} of ${room.questions.length}</span>
+        <span class="pill">Code: ${escapeHtml(room.code)}</span>
       </div>
       <div class="progress-track"><div class="progress-fill" style="width:${pct}%;"></div></div>
       <div class="score-strip">
-        <div class="score-chip"><div class="sc-name" style="color:var(--green);">${escapeHtml(state.player.name)}</div><div class="sc-val">${m.scores.p1}</div></div>
-        <div class="score-chip"><div class="sc-name" style="color:#C9C1FF;">${escapeHtml(m.p2name)}</div><div class="sc-val">${m.scores.p2}</div></div>
+        <div class="score-chip"><div class="sc-name" style="color:var(--green);">${escapeHtml(myName)} (you)</div><div class="sc-val">${room.scores[myRole]||0}</div></div>
+        <div class="score-chip"><div class="sc-name" style="color:#C9C1FF;">${escapeHtml(oppName||"…")}</div><div class="sc-val">${room.scores[oppRole]||0}</div></div>
       </div>
       <div class="card question-card">
         <div class="qlabel">Solve:</div>
         <div class="question-text">${q.text} = ?</div>
-        <div class="options-grid">
-          ${m.options.map(opt => {
-            let cls = "opt-btn";
-            let disabled = m.phase !== "answering";
-            if(m.phase === "revealed"){
-              disabled = true;
-              if(opt === q.answer) cls += " correct-pick";
-              else if(m.lastResult && !m.lastResult.correct && opt === m.lastResult.picked) cls += " wrong-pick";
-            }
-            return `<button class="${cls}" ${disabled?"disabled":""} onclick="mpAnswer(${JSON.stringify(opt)})">${opt}</button>`;
-          }).join("")}
-        </div>
-        ${m.phase === "ready" ? `
-          <div class="buzzer-row">
-            <button class="buzzer p1" onclick="mpBuzz('p1')"><span class="bname">${escapeHtml(state.player.name)}</span>Buzz in!</button>
-            <button class="buzzer p2" onclick="mpBuzz('p2')"><span class="bname">${escapeHtml(m.p2name)}</span>Buzz in!</button>
+        ${room.phase === "ready" ? `
+          <button class="btn nebula block" style="max-width:260px; margin:0 auto; padding:18px;" onclick="mpBuzzIn()">🔔 Buzz In!</button>
+          ${local.buzzMsg ? `<div class="feedback wrong" style="margin-top:14px;">${escapeHtml(local.buzzMsg)}</div>` : ""}
+        ` : `
+          <div class="options-grid">
+            ${room.options.map(opt => {
+              let cls = "opt-btn";
+              let disabled = true;
+              if(room.phase === "answering"){ disabled = !iBuzzedFirst; }
+              if(room.phase === "revealed"){
+                disabled = true;
+                if(opt === q.answer) cls += " correct-pick";
+                else if(room.lastResult && !room.lastResult.correct && opt === room.lastResult.picked) cls += " wrong-pick";
+              }
+              return `<button class="${cls}" ${disabled?"disabled":""} onclick="mpAnswerPick(${JSON.stringify(opt)})">${opt}</button>`;
+            }).join("")}
+          </div>
+        `}
+        ${room.phase === "answering" ? `
+          <div class="feedback" style="background:rgba(255,200,87,0.12); color:var(--gold); border:1px solid rgba(255,200,87,0.4); margin-top:16px;">
+            ${iBuzzedFirst ? "You buzzed in — pick fast!" : `${escapeHtml(oppName)} buzzed in — waiting on their answer…`}
           </div>
         ` : ""}
-        ${m.phase === "answering" ? `
-          <div class="feedback" style="background:rgba(255,200,87,0.12); color:var(--gold); border:1px solid rgba(255,200,87,0.4);">
-            ${escapeHtml(m.buzzedBy === "p1" ? state.player.name : m.p2name)} buzzed in — pick the answer fast!
-          </div>
-        ` : ""}
-        ${m.phase === "revealed" ? `
-          <div class="feedback ${m.lastResult.correct ? "correct" : "wrong"}">
-            ${m.lastResult.correct
-              ? `✅ ${escapeHtml(m.lastResult.name)} scores! ${escapeHtml(pick(MOTIVATE_CORRECT))}`
-              : (m.lastResult.buzzedBy ? `❌ ${escapeHtml(m.lastResult.name)} picked the wrong answer. ${escapeHtml(pick(MOTIVATE_WRONG))}` : `⏱️ Nobody buzzed in time!`)}
+        ${room.phase === "revealed" ? `
+          <div class="feedback ${room.lastResult && room.lastResult.correct ? "correct" : "wrong"}" style="margin-top:16px;">
+            ${room.lastResult && room.lastResult.correct
+              ? `✅ ${escapeHtml(room.lastResult.name)} scores! ${escapeHtml(room.lastResult.msg || "")}`
+              : `❌ ${escapeHtml(room.lastResult ? room.lastResult.name : "")} picked the wrong answer. ${escapeHtml(room.lastResult ? (room.lastResult.msg || "") : "")}`}
           </div>
           <div style="margin-top:18px;">
-            <button class="btn" onclick="mpNextRound()">${m.round+1 < m.questions.length ? "Next Round ➜" : "See Results 🏁"}</button>
+            <button class="btn" onclick="mpNextRoundRoom()">${room.round+1 < room.questions.length ? "Next Round ➜" : "See Results 🏁"}</button>
           </div>
         ` : ""}
       </div>
+      <div class="btn-row"><button class="btn secondary small" onclick="mpLeaveDuel()">Leave Duel</button></div>
     </div>
   `;
 }
-function mpBuzz(playerKeyId){
-  const m = state.mp;
-  if(m.phase !== "ready") return;
-  playBuzz();
-  m.phase = "answering";
-  m.buzzedBy = playerKeyId;
-  render();
-}
-function mpAnswer(opt){
-  const m = state.mp;
-  if(m.phase !== "answering") return;
-  const q = m.questions[m.round];
-  const correct = opt === q.answer;
-  const name = m.buzzedBy === "p1" ? state.player.name : m.p2name;
-  if(correct){
-    m.scores[m.buzzedBy]++;
-    playCorrect();
-  } else {
-    playWrong();
+async function mpBuzzIn(){
+  const local = state.mp;
+  if(!local) return;
+  const fresh = await loadRoom(local.code);
+  if(!fresh || fresh.phase !== "ready"){
+    local.room = fresh || local.room;
+    local.buzzMsg = "Too slow — your rival already buzzed in!";
+    render();
+    return;
   }
-  m.lastResult = { correct, picked: opt, name, buzzedBy: m.buzzedBy };
-  m.phase = "revealed";
+  fresh.buzzedBy = local.role;
+  fresh.phase = "answering";
+  fresh.updatedAt = Date.now();
+  await saveRoom(local.code, fresh);
+  local.room = fresh;
+  local.buzzMsg = "";
+  playBuzz();
   render();
 }
-function mpNextRound(){
-  const m = state.mp;
-  if(m.round + 1 < m.questions.length){
-    m.round++;
-    m.phase = "ready";
-    m.buzzedBy = null;
-    m.lastResult = null;
-    m.options = genOptions(m.questions[m.round].answer);
+async function mpAnswerPick(opt){
+  const local = state.mp;
+  if(!local) return;
+  const fresh = await loadRoom(local.code);
+  if(!fresh || fresh.phase !== "answering" || fresh.buzzedBy !== local.role){
+    local.room = fresh || local.room;
+    render();
+    return;
+  }
+  const q = fresh.questions[fresh.round];
+  const correct = opt === q.answer;
+  if(correct) fresh.scores[local.role] = (fresh.scores[local.role]||0) + 1;
+  const name = local.role === "host" ? fresh.hostName : fresh.guestName;
+  fresh.lastResult = {
+    correct, picked: opt, name, buzzedBy: local.role,
+    msg: correct ? pick(MOTIVATE_CORRECT) : pick(MOTIVATE_WRONG),
+  };
+  fresh.phase = "revealed";
+  fresh.updatedAt = Date.now();
+  await saveRoom(local.code, fresh);
+  local.room = fresh;
+  if(correct) playCorrect(); else playWrong();
+  render();
+}
+async function mpNextRoundRoom(){
+  const local = state.mp;
+  if(!local) return;
+  const fresh = await loadRoom(local.code);
+  if(!fresh || fresh.phase !== "revealed"){
+    local.room = fresh || local.room;
+    render();
+    return;
+  }
+  if(fresh.round + 1 < fresh.questions.length){
+    fresh.round++;
+    fresh.phase = "ready";
+    fresh.buzzedBy = null;
+    fresh.lastResult = null;
+    fresh.options = genOptions(fresh.questions[fresh.round].answer);
+    fresh.updatedAt = Date.now();
+    await saveRoom(local.code, fresh);
+    local.room = fresh;
     render();
   } else {
-    finishMp();
+    fresh.phase = "finished";
+    fresh.updatedAt = Date.now();
+    await saveRoom(local.code, fresh);
+    local.room = fresh;
+    playWin();
+    await handleMpFinish();
+    state.screen = "mpResult";
+    stopMpPolling();
+    render();
   }
 }
-async function finishMp(){
-  const m = state.mp;
-  const total = m.questions.length;
-  const p1pct = Math.round((m.scores.p1 / total) * 100);
-  const p2pct = Math.round((m.scores.p2 / total) * 100);
-  const p1badge = getBadge(p1pct);
-  const p2badge = getBadge(p2pct);
-  await savePersonalScore(state.player, m.scores.p1, total, "Multiplayer", m.operation);
+async function handleMpFinish(){
+  const local = state.mp;
+  if(!local || local.recorded || !local.room) return;
+  local.recorded = true;
+  const room = local.room;
+  const total = room.questions.length;
+  const myScore = room.scores[local.role] || 0;
+  const myName = local.role === "host" ? room.hostName : room.guestName;
+  const mySchool = local.role === "host" ? room.hostSchool : room.guestSchool;
+  const myGrade = local.role === "host" ? room.hostGrade : room.guestGrade;
+  await savePersonalScore({ name: myName, school: mySchool, grade: myGrade }, myScore, total, "Multiplayer", room.operation);
   await addLeaderboardEntry({
-    name: state.player.name, school: state.player.school, grade: state.player.grade,
-    mode: "Multiplayer", score: m.scores.p1, total, date: new Date().toISOString(),
+    name: myName, school: mySchool, grade: myGrade,
+    mode: "Multiplayer", score: myScore, total, date: new Date().toISOString(),
   });
-  await addLeaderboardEntry({
-    name: m.p2name, school: state.player.school, grade: state.player.grade,
-    mode: "Multiplayer", score: m.scores.p2, total, date: new Date().toISOString(),
-  });
-  m.result = { total, p1pct, p2pct, p1badge, p2badge };
-  playWin();
-  state.screen = "mpResult";
+}
+function mpLeaveDuel(){
+  stopMpPolling();
+  state.mp = null;
+  state.screen = "menu";
   render();
 }
+
 function renderMpResult(root){
-  const m = state.mp;
-  const r = m.result;
-  const winner = m.scores.p1 === m.scores.p2 ? null : (m.scores.p1 > m.scores.p2 ? state.player.name : m.p2name);
+  const local = state.mp;
+  const room = local ? local.room : null;
+  if(!room){
+    root.innerHTML = `${topbar()}<div class="wrap"><div class="empty">Loading results…</div></div>`;
+    return;
+  }
+  const total = room.questions.length;
+  const hostScore = room.scores.host || 0, guestScore = room.scores.guest || 0;
+  const hostPct = Math.round((hostScore/total)*100), guestPct = Math.round((guestScore/total)*100);
+  const hostBadge = getBadge(hostPct), guestBadge = getBadge(guestPct);
+  const winner = hostScore === guestScore ? null : (hostScore > guestScore ? room.hostName : room.guestName);
+  const myRole = local.role;
   root.innerHTML = `
     ${topbar()}
     <div class="wrap" style="max-width:640px;">
@@ -881,19 +1089,19 @@ function renderMpResult(root){
         <div class="rocket-divider"><span class="dash"></span><span class="rk">🛰️</span><span class="dash"></span></div>
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:18px; margin-top:6px;">
           <div>
-            <div class="mono" style="font-size:26px; font-weight:700;">${m.scores.p1} / ${r.total}</div>
-            <div style="font-size:12px; color:var(--dim); margin-bottom:6px;">${escapeHtml(state.player.name)} · ${r.p1pct}%</div>
-            <div class="badge-patch tier-${r.p1badge.tier}" style="width:90px; height:90px;">
-              <div class="bicon" style="font-size:28px;">${r.p1badge.icon}</div>
-              <div class="bname" style="font-size:9.5px;">${escapeHtml(r.p1badge.name)}</div>
+            <div class="mono" style="font-size:26px; font-weight:700;">${hostScore} / ${total}</div>
+            <div style="font-size:12px; color:var(--dim); margin-bottom:6px;">${escapeHtml(room.hostName)}${myRole==='host'?' (you)':''} · ${hostPct}%</div>
+            <div class="badge-patch tier-${hostBadge.tier}" style="width:90px; height:90px;">
+              <div class="bicon" style="font-size:28px;">${hostBadge.icon}</div>
+              <div class="bname" style="font-size:9.5px;">${escapeHtml(hostBadge.name)}</div>
             </div>
           </div>
           <div>
-            <div class="mono" style="font-size:26px; font-weight:700;">${m.scores.p2} / ${r.total}</div>
-            <div style="font-size:12px; color:var(--dim); margin-bottom:6px;">${escapeHtml(m.p2name)} · ${r.p2pct}%</div>
-            <div class="badge-patch tier-${r.p2badge.tier}" style="width:90px; height:90px;">
-              <div class="bicon" style="font-size:28px;">${r.p2badge.icon}</div>
-              <div class="bname" style="font-size:9.5px;">${escapeHtml(r.p2badge.name)}</div>
+            <div class="mono" style="font-size:26px; font-weight:700;">${guestScore} / ${total}</div>
+            <div style="font-size:12px; color:var(--dim); margin-bottom:6px;">${escapeHtml(room.guestName)}${myRole==='guest'?' (you)':''} · ${guestPct}%</div>
+            <div class="badge-patch tier-${guestBadge.tier}" style="width:90px; height:90px;">
+              <div class="bicon" style="font-size:28px;">${guestBadge.icon}</div>
+              <div class="bname" style="font-size:9.5px;">${escapeHtml(guestBadge.name)}</div>
             </div>
           </div>
         </div>
@@ -986,11 +1194,13 @@ async function renderMyScores(root){
 /* =========================================================
    NAV HELPERS
 ========================================================= */
-function goMenu(){ state.screen = "menu"; render(); }
-function goSoloSetup(){ state.screen = "soloSetup"; render(); }
-function goMpSetup(){ state.screen = "mpSetup"; render(); }
-function goLeaderboard(){ state.screen = "leaderboard"; render(); }
-function goMyScores(){ state.screen = "myscores"; render(); }
+function goMenu(){ stopMpPolling(); state.screen = "menu"; render(); }
+function goSoloSetup(){ stopMpPolling(); state.screen = "soloSetup"; render(); }
+function goMpSetup(){ stopMpPolling(); state.mp = null; state.mpJoinError = ""; state.screen = "mpSetup"; render(); }
+function goMpHostForm(){ state.screen = "mpHostForm"; render(); }
+function goMpJoinForm(){ state.mpJoinError = ""; state.screen = "mpJoinForm"; render(); }
+function goLeaderboard(){ stopMpPolling(); state.screen = "leaderboard"; render(); }
+function goMyScores(){ stopMpPolling(); state.screen = "myscores"; render(); }
 
 /* =========================================================
    BOOT
